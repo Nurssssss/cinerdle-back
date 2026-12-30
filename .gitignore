@@ -1,2 +1,39 @@
+# Секреты. Образец env.example сюда не входит, он нужен в репозитории
 .env
+.env.*
+*.env
+.envrc
+*.pem
+*.key
+*.p12
+id_rsa*
+id_ed25519*
+
+# Дампы и копии баз. Миграции: исключение, это код
+*.sql
+!/internal/migrations/*.sql
+*.sql.gz
+*.dump
+*.bundle
+*.sqlite
+*.sqlite3
+backups/
+
+# Логи
+*.log
+logs/
+
+# Сборка и зависимости
+node_modules/
+web/dist/
+*.tsbuildinfo
+/api
+/bin/
+*.test
+coverage.out
+
+# Личные файлы инструментов
 .claude/
+.idea/
+.vscode/
+.DS_Store

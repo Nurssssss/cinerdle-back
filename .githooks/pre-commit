@@ -1,0 +1,70 @@
+#!/bin/sh
+# Не пускает в коммит файлы .env и строки, похожие на настоящие ключи.
+# Включить один раз в каждой копии репозитория:
+#   git config core.hooksPath .githooks
+# Проверяет только то, что добавляется. Найденное значение не печатает.
+# Ложное срабатывание: git commit --no-verify (сначала убедитесь, что это не ключ).
+
+LC_ALL=C
+export LC_ALL
+bad=0
+
+# --- Имена файлов. Удалять .env можно, добавлять и менять нельзя ---
+names=$(git -c core.quotePath=false diff --cached --no-renames --name-only --diff-filter=d) || {
+	echo "pre-commit: не удалось получить список файлов" >&2
+	exit 1
+}
+files=$(printf '%s\n' "$names" | grep -E '(^|/)(\.env(\..*)?|[^/]*\.env)"?$')
+if [ -n "$files" ]; then
+	echo "Коммит остановлен: файл с секретами" >&2
+	printf '%s\n' "$files" | sed 's/^/  /' >&2
+	echo "Убрать из коммита: git rm --cached -- ФАЙЛ (на диске он останется)" >&2
+	bad=1
+fi
+
+# --- Содержимое: только добавленные строки, в виде «файл:строка<TAB>текст» ---
+diff=$(git -c core.quotePath=false diff --cached --no-renames --no-color --no-ext-diff --no-textconv \
+	--diff-filter=d --src-prefix=a/ --dst-prefix=b/ -U0) || {
+	echo "pre-commit: не удалось получить изменения" >&2
+	exit 1
+}
+added=$(printf '%s\n' "$diff" | awk '
+	left == 0 && /^\+\+\+ / { file = substr($0, 7); sub(/\t$/, "", file); next }
+	left == 0 && /^@@ / {
+		split($3, a, ","); line = substr(a[1], 2) + 0
+		left = (a[2] == "") ? 1 : a[2] + 0
+		next
+	}
+	left > 0 && /^\+/ { print file ":" line "\t" substr($0, 2); line++; left-- }
+')
+
+# check ВИД ШАБЛОН
+check() {
+	hits=$(printf '%s\n' "$added" | grep -E -e "$2")
+	if [ $? -gt 1 ]; then
+		echo "pre-commit: сломан шаблон «$1»" >&2
+		bad=1
+		return
+	fi
+	[ -z "$hits" ] && return
+	echo "Коммит остановлен: $1" >&2
+	printf '%s\n' "$hits" | cut -f1 | sed 's/^/  /' >&2
+	bad=1
+}
+
+q="[\"'\`]?"
+check "приватный ключ" '-----BEGIN [A-Z ]*PRIVATE KEY'
+check "токен JWT (в том числе ключ TMDb v4)" 'eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{20,}'
+check "ключ известного сервиса" '(AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AIza[A-Za-z0-9_-]{30,}|xox[abpr]-[A-Za-z0-9-]{20,}|sk-[A-Za-z0-9_-]{24,}|xsmtpsib-[A-Za-z0-9-]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|(^|[^A-Za-z0-9_])re_[A-Za-z0-9]{6,}_[A-Za-z0-9]{16,})'
+# Так выглядят ключ TMDb v3 и всё, что выдаёт openssl rand -hex
+check "длинное шестнадцатеричное значение" "([\"'\`=]|: )[0-9A-Fa-f]{32,}([^A-Za-z0-9]|\$)"
+# От 16 знаков: короче бывают тестовые значения. ${ИМЯ:?текст} из compose проходит
+check "значение секретной переменной" "(SECRET|PASSWORD|API_KEY|TOKEN)$q[[:space:]]*[=:][[:space:]]*$q([^][:space:]\$<>(){}\"'\`,;?[][^][:space:]\$<>(){}\"'\`,;[]{15,}|[a-z]{4} [a-z]{4} [a-z]{4} [a-z]{4})"
+# Подстановка ${...} и образец с <...> проходят
+check "строка подключения с паролем" '[a-z][a-z0-9+]*://[^][:space:]/:@"]+:[^][:space:]$<{@/"][^][:space:]@/"]*@'
+
+if [ "$bad" -ne 0 ]; then
+	echo "Если это точно не секрет: git commit --no-verify" >&2
+	exit 1
+fi
+exit 0

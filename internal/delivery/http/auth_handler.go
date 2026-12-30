@@ -1,152 +1,230 @@
 package http
 
 import (
+	"cinerdle-back/internal/delivery/dto"
 	"cinerdle-back/internal/domain"
+	"cinerdle-back/internal/usecases"
+	apperrors "cinerdle-back/pkg/errors"
 	"context"
-	"encoding/json"
-	"log"
+	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gofrs/uuid"
 )
 
-type AuthHandler struct {
-	authUseCase AuthUseCase
-}
+const (
+	sessionCookie = "session"
+	// Связывает код из письма с браузером, где начата регистрация. Иначе чужая
+	// заявка на ту же почту могла бы подменить пароль будущего аккаунта.
+	registrationCookie     = "registration"
+	registrationCookiePath = "/api/v1/auth"
+	registrationCookieTTL  = 24 * time.Hour
+
+	logoutTimeout = 5 * time.Second
+)
+
 type AuthUseCase interface {
-	Register(ctx context.Context, email string, password string, nickname string) (*domain.User, error)
-	Login(ctx context.Context, email, password string) (string, error)
-	VerifyEmail(ctx context.Context, code string) error
+	CreateGuest(ctx context.Context, nickname string) (*domain.User, error)
+	Register(ctx context.Context, in usecases.RegisterInput) (*domain.Registration, error)
+	ResendCode(ctx context.Context, registrationID uuid.UUID, email string) (string, error)
+	VerifyEmail(ctx context.Context, registrationID uuid.UUID, email, code string) (*domain.User, error)
+	Login(ctx context.Context, email, password string) (*domain.User, error)
 	GetProfile(ctx context.Context, userID uuid.UUID) (*domain.User, error)
+	ChangeNickname(ctx context.Context, userID uuid.UUID, nickname string) (*domain.User, error)
 }
 
-func NewAuthHandler(authUseCase AuthUseCase) *AuthHandler {
-	return &AuthHandler{
-		authUseCase: authUseCase,
-	}
-}
-
-type registerRequest struct {
-	Email    string `json:"email"`
-	Password string `json:"password"`
+type nicknameRequest struct {
 	Nickname string `json:"nickname"`
 }
 
-type registerResponse struct {
-	ID         uuid.UUID `json:"id"`
-	Email      string    `json:"email"`
-	Nickname   string    `json:"nickname"`
-	IsVerified bool      `json:"is_verified"`
-	Wins       int       `json:"wins"`
-	Loses      int       `json:"loses"`
-	CreatedAt  time.Time `json:"created_at"`
-	UpdatedAt  time.Time `json:"updated_at"`
-}
-type profileResponse struct {
-	ID         uuid.UUID `json:"id"`
-	Email      string    `json:"email"`
-	Nickname   string    `json:"nickname"`
-	IsVerified bool      `json:"is_verified"`
-	Wins       int       `json:"wins"`
-	Loses      int       `json:"loses"`
-	CreatedAt  time.Time `json:"created_at"`
-	UpdatedAt  time.Time `json:"updated_at"`
-}
-
-func (ah *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
-	var req registerRequest
-	err := json.NewDecoder(r.Body).Decode(&req)
-	if err != nil {
-
-		http.Error(w, err.Error(), http.StatusBadRequest)
+func (rt *Router) createGuest(w http.ResponseWriter, r *http.Request) {
+	var req nicknameRequest
+	if !rt.allow(w, rt.cfg.Limits.Guest, rt.clientIP(r)) || !readJSON(w, r, &req) {
 		return
 	}
-	user, err := ah.authUseCase.Register(r.Context(), req.Email, req.Password, req.Nickname)
+	user, err := rt.auth.CreateGuest(r.Context(), req.Nickname)
 	if err != nil {
-		log.Println(err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		rt.fail(w, r, err)
 		return
 	}
-	w.WriteHeader(http.StatusCreated)
-	regResponse := &registerResponse{
-		ID:         user.ID,
-		Email:      user.Email,
-		Nickname:   user.Nickname,
-		IsVerified: user.IsVerified,
-		Wins:       user.Wins,
-		Loses:      user.Losses,
-		CreatedAt:  user.CreatedAt,
-		UpdatedAt:  user.UpdatedAt,
+	rt.signIn(w, r, http.StatusCreated, user)
+}
+
+func (rt *Router) register(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+		Nickname string `json:"nickname"`
 	}
-	json.NewEncoder(w).Encode(regResponse)
-
-}
-
-type loginRequest struct {
-	Email    string `json:"email"`
-	Password string `json:"password"`
-}
-
-func (ah *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
-	var req loginRequest
-	err := json.NewDecoder(r.Body).Decode(&req)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	if !rt.allow(w, rt.cfg.Limits.Register, rt.clientIP(r)) || !readJSON(w, r, &req) {
 		return
 	}
-	token, err := ah.authUseCase.Login(r.Context(), req.Email, req.Password)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-
-	}
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(token)
-}
-
-type verifyRequest struct {
-	Code string `json:"code"`
-}
-
-func (ah *AuthHandler) VerifyEmail(w http.ResponseWriter, r *http.Request) {
-	var req verifyRequest
-	err := json.NewDecoder(r.Body).Decode(&req)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	session, err := rt.session(r) // без сессии регистрироваться тоже можно
+	if err != nil && !errors.Is(err, apperrors.ErrUnauthorized) {
+		rt.fail(w, r, err)
 		return
 	}
-	err = ah.authUseCase.VerifyEmail(r.Context(), req.Code)
+	reg, err := rt.auth.Register(r.Context(), usecases.RegisterInput{
+		Email: req.Email, Password: req.Password, Nickname: req.Nickname,
+		UserID: session.UserID, Previous: registrationID(r),
+	})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		rt.fail(w, r, err)
 		return
 	}
-	w.WriteHeader(http.StatusOK)
-
+	rt.setCookie(w, registrationCookie, reg.ID.String(), registrationCookiePath, registrationCookieTTL)
+	dto.WriteJSON(w, http.StatusAccepted, map[string]string{"email": reg.Email})
 }
 
-type getProfileRequest struct {
-	UserID uuid.UUID `json:"userID"`
-}
-
-func (ah *AuthHandler) GetProfile(w http.ResponseWriter, r *http.Request) {
-	userID := r.Context().Value("user_id").(uuid.UUID)
-	user, err := ah.authUseCase.GetProfile(r.Context(), userID)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+func (rt *Router) resendCode(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Email string `json:"email"`
+	}
+	if !rt.allow(w, rt.cfg.Limits.Register, rt.clientIP(r)) || !readJSON(w, r, &req) {
 		return
 	}
-
-	w.WriteHeader(http.StatusOK)
-	profileResponse := &profileResponse{
-		ID:         user.ID,
-		Email:      user.Email,
-		Nickname:   user.Nickname,
-		IsVerified: user.IsVerified,
-		Wins:       user.Wins,
-		Loses:      user.Losses,
-		CreatedAt:  user.CreatedAt,
-		UpdatedAt:  user.UpdatedAt,
+	email, err := rt.auth.ResendCode(r.Context(), registrationID(r), req.Email)
+	if err != nil {
+		rt.fail(w, r, err)
+		return
 	}
-	json.NewEncoder(w).Encode(profileResponse)
+	dto.WriteJSON(w, http.StatusAccepted, map[string]string{"email": email})
 }
+
+func (rt *Router) verifyEmail(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Email string `json:"email"`
+		Code  string `json:"code"`
+	}
+	if !rt.allow(w, rt.cfg.Limits.Verify, rt.clientIP(r)) || !readJSON(w, r, &req) {
+		return
+	}
+	user, err := rt.auth.VerifyEmail(r.Context(), registrationID(r), req.Email, req.Code)
+	if err != nil {
+		rt.fail(w, r, err)
+		return
+	}
+	rt.setCookie(w, registrationCookie, "", registrationCookiePath, -time.Second)
+	rt.signIn(w, r, http.StatusOK, user)
+}
+
+func (rt *Router) login(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+	ip := rt.clientIP(r)
+	if !rt.allow(w, rt.cfg.Limits.Login, ip) {
+		rt.loginFailures.add()
+		return
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if !rt.allow(w, rt.cfg.Limits.LoginEmail, emailKey(req.Email)+" "+ip) {
+		rt.loginFailures.add()
+		return
+	}
+	user, err := rt.auth.Login(r.Context(), req.Email, req.Password)
+	if err != nil {
+		if errors.Is(err, apperrors.ErrInvalidCredentials) {
+			rt.loginFailures.add()
+		}
+		rt.fail(w, r, err)
+		return
+	}
+	rt.signIn(w, r, http.StatusOK, user)
+}
+
+// logout отзывает сессию на сервере и закрывает её WebSocket: игра при этом
+// идёт дальше, как при обычном обрыве связи. Если отозвать не удалось, cookie
+// остаётся, чтобы выход можно было повторить.
+func (rt *Router) logout(w http.ResponseWriter, r *http.Request) {
+	// Клиент мог уйти со страницы, отзыв всё равно надо довести до конца.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), logoutTimeout)
+	defer cancel()
+	session, err := rt.session(r.WithContext(ctx))
+	if err == nil {
+		err = rt.sessions.Revoke(ctx, session)
+	}
+	if err != nil && !errors.Is(err, apperrors.ErrUnauthorized) {
+		rt.fail(w, r, err)
+		return
+	}
+	rt.ws.CloseSession(session.ID)
+	rt.setCookie(w, sessionCookie, "", "/", -time.Second)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (rt *Router) getProfile(w http.ResponseWriter, r *http.Request, session usecases.Session) {
+	user, err := rt.auth.GetProfile(r.Context(), session.UserID)
+	if err != nil {
+		rt.fail(w, r, err)
+		return
+	}
+	token, err := rt.sessions.Renew(session)
+	if err != nil {
+		rt.fail(w, r, err)
+		return
+	}
+	if token != "" {
+		rt.setCookie(w, sessionCookie, token, "/", rt.cfg.SessionTTL)
+	}
+	writeUser(w, http.StatusOK, user)
+}
+
+func (rt *Router) updateProfile(w http.ResponseWriter, r *http.Request, session usecases.Session) {
+	var req nicknameRequest
+	if !rt.allow(w, rt.cfg.Limits.Profile, session.UserID.String()) || !readJSON(w, r, &req) {
+		return
+	}
+	user, err := rt.auth.ChangeNickname(r.Context(), session.UserID, req.Nickname)
+	if err != nil {
+		rt.fail(w, r, err)
+		return
+	}
+	rt.games.Rename(user.ID, user.Nickname)
+	writeUser(w, http.StatusOK, user)
+}
+
+func (rt *Router) signIn(w http.ResponseWriter, r *http.Request, status int, user *domain.User) {
+	token, err := rt.sessions.Start(user)
+	if err != nil {
+		rt.fail(w, r, err)
+		return
+	}
+	rt.setCookie(w, sessionCookie, token, "/", rt.cfg.SessionTTL)
+	writeUser(w, status, user)
+}
+
+func writeUser(w http.ResponseWriter, status int, user *domain.User) {
+	dto.WriteJSON(w, status, map[string]dto.User{"user": dto.FromUser(*user)})
+}
+
+func (rt *Router) setCookie(w http.ResponseWriter, name, value, path string, ttl time.Duration) {
+	http.SetCookie(w, &http.Cookie{
+		Name: name, Value: value, Path: path, MaxAge: int(ttl.Seconds()),
+		HttpOnly: true, Secure: rt.cfg.SecureCookies, SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// session возвращает вход из cookie или ErrUnauthorized.
+func (rt *Router) session(r *http.Request) (usecases.Session, error) {
+	cookie, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return usecases.Session{}, apperrors.ErrUnauthorized
+	}
+	return rt.sessions.Authenticate(r.Context(), cookie.Value)
+}
+
+func registrationID(r *http.Request) uuid.UUID {
+	cookie, err := r.Cookie(registrationCookie)
+	if err != nil {
+		return uuid.Nil
+	}
+	return uuid.FromStringOrNil(cookie.Value)
+}
+
+func emailKey(email string) string { return strings.ToLower(strings.TrimSpace(email)) }

@@ -1,0 +1,77 @@
+# Наружу открыт только Caddy. Настройки берутся из .env, образец: env.example.
+name: kinogik
+
+x-logging: &logging # иначе журналы растут, пока не кончится диск
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      POSTGRES_USER: kinogik
+      POSTGRES_DB: kinogik
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?задайте POSTGRES_PASSWORD в .env}
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kinogik -d kinogik"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  app:
+    build: .
+    restart: unless-stopped
+    logging: *logging
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://kinogik:${POSTGRES_PASSWORD}@db:5432/kinogik?sslmode=disable
+      APPBASE_URL: https://${DOMAIN:?задайте DOMAIN в .env}
+      TRUST_PROXY: "true" # запросы приходят только через Caddy
+      JWT_SECRET: ${JWT_SECRET:?задайте JWT_SECRET в .env}
+      TMDB_API_KEY: ${TMDB_API_KEY:?задайте TMDB_API_KEY в .env}
+      SMTP_ADDRESS: ${SMTP_ADDRESS:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_LOGIN: ${SMTP_LOGIN:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      # Пусто: значения по умолчанию из кода
+      MAIL_PER_HOUR: ${MAIL_PER_HOUR:-}
+      MAIL_PER_DAY: ${MAIL_PER_DAY:-}
+      TMDB_BASE_URL: ${TMDB_BASE_URL:-}
+      TURN_DURATION: ${TURN_DURATION:-}
+      PAGE_RETURN_TIME: ${PAGE_RETURN_TIME:-}
+      START_COUNTDOWN: ${START_COUNTDOWN:-}
+    stop_grace_period: 30s # успеть отменить игры и записать это в базу
+    security_opt:
+      - no-new-privileges:true
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    logging: *logging
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      DOMAIN: ${DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  db:
+  caddy_data:
+  caddy_config:

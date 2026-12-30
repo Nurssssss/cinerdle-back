@@ -1,78 +1,73 @@
 package main
 
 import (
-	"cinerdle-back/internal/adapters/email"
-	"cinerdle-back/internal/adapters/repository"
-	adapters "cinerdle-back/internal/adapters/tmdb"
-	delivery "cinerdle-back/internal/delivery/http"
-	websocket "cinerdle-back/internal/delivery/websocket"
-	"cinerdle-back/internal/usecases"
+	"cinerdle-back/internal/app"
 	"cinerdle-back/pkg/config"
-	"cinerdle-back/pkg/jwt"
-	"cinerdle-back/pkg/password"
-	"database/sql"
+	"context"
+	"errors"
 	"fmt"
-	"log"
+	"io/fs"
+	"log/slog"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/joho/godotenv"
-	_ "github.com/lib/pq"
 )
 
+const shutdownTimeout = 25 * time.Second
+
 func main() {
-	godotenv.Load()
-	cfg := config.LoadConfig()
-	db, err := sql.Open("postgres", cfg.DatabaseURL)
-
-	if err != nil {
-		log.Fatal(err)
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	if err := run(); err != nil {
+		slog.Error("сервер остановлен с ошибкой", "error", err)
+		os.Exit(1)
 	}
-	err = db.Ping()
-	if err != nil {
-		log.Fatal(err)
+}
+
+func run() error {
+	if err := godotenv.Load(); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		// Текст ошибки разбора может содержать строку файла, то есть секрет.
+		return errors.New(".env: файл не удалось прочитать или разобрать")
 	}
-	userRepo := repository.NewPostgresUserRepository(db)
-	emailRepo := repository.NewPostgreEmailVerificationRepository(db)
-	passwordHasher := password.NewBcryptHasher(14)
-	jwtManager := jwt.NewJwtManagerImpl(cfg.JWTSecret)
-	emailVerification := email.NewSmtpEmailSender(
-		cfg.SMTPAddress, cfg.SMTPPort, cfg.SMTPLogin, cfg.SMTPPassword,
-	)
-	authCase := usecases.NewAuthCase(
-		userRepo, emailRepo, passwordHasher, jwtManager, emailVerification,
-	)
-	authHand := delivery.NewAuthHandler(authCase)
-	authMiddleCase := delivery.NewAuthMiddleware(jwtManager)
-	tmdbClient := adapters.NewTMDbClient(
-		cfg.TMDbAPIKey,
-		http.Client{},
-	)
+	cfg, err := config.LoadConfig()
+	if err != nil {
+		return fmt.Errorf("настройки: %w", err)
+	}
+	if cfg.WeakSecret() {
+		slog.Warn("JWT_SECRET короче 32 символов: годится только для локального запуска")
+	}
 
-	movieRepo := repository.NewPostgresMovieRepository(db)
-	movieCase := usecases.NewMovieUseCase(
-		tmdbClient, movieRepo,
-	)
-	movieHand := delivery.NewMovieHandler(movieCase)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	// gameSession ----  POST find-game
-	gameRepo := repository.NewPostgressGameSessionRepository(db)
+	a, err := app.New(ctx, cfg, app.Options{})
+	if err != nil {
+		return err
+	}
+	server := &http.Server{
+		Addr:    cfg.Port,
+		Handler: a.Handler,
+		// На WebSocket не влияют: при переходе соединения дедлайны снимаются.
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      40 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- server.ListenAndServe() }()
+	slog.Info("сервер запущен", "addr", cfg.Port)
 
-	gameCase := usecases.NewGameSessionUseCase(
-		gameRepo,
-	)
-	gameHand := delivery.NewGameHandler(gameCase)
-	// конец -- gameSession
+	select {
+	case err = <-serveErr: // например, порт занят
+	case <-ctx.Done():
+		slog.Info("останавливаемся")
+	}
+	stop() // повторный сигнал завершит процесс сразу
 
-	// gamewebsocket -- GET handle-connection
-
-	hub := websocket.NewHub()
-	gameWebSocketHandler := websocket.NewWebsocketHandler(gameCase, hub)
-	// end
-
-	router := delivery.NewRouter(authHand, authMiddleCase, movieHand, gameHand, gameWebSocketHandler)
-	mux := http.NewServeMux()
-	router.Setup(mux)
-	fmt.Println("Server started on :8080")
-	http.ListenAndServe(cfg.Port, mux)
-
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	return errors.Join(err, a.Shutdown(shutdownCtx, server.Shutdown))
 }

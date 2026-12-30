@@ -1,0 +1,18 @@
+# В образ попадает только то, что нужно для сборки. Секреты: никогда.
+.env
+.env.*
+**/.env
+**/.env.*
+env.example
+.git
+.claude
+.DS_Store
+**/.DS_Store
+docs
+README.md
+Dockerfile
+docker-compose.yml
+Caddyfile
+backups
+web/node_modules
+web/dist

@@ -1,54 +1,63 @@
 package jwt
 
 import (
-	"errors"
+	"fmt"
 	"time"
 
 	"github.com/gofrs/uuid"
 	jwtlib "github.com/golang-jwt/jwt/v5"
 )
 
+// Claims это содержимое токена. У продлённого токена те же SessionID и Version.
+type Claims struct {
+	UserID    uuid.UUID
+	SessionID uuid.UUID
+	Version   int // версия входов пользователя, растёт при смене пароля
+	Expires   time.Time
+}
+
+type wireClaims struct {
+	jwtlib.RegisteredClaims
+	Version int `json:"ver"` // в токенах, выпущенных до смены паролей, поля нет: это версия 0
+}
+
 type JwtManagerImpl struct {
-	secret string
+	secret []byte
 }
 
 func NewJwtManagerImpl(secret string) *JwtManagerImpl {
-	return &JwtManagerImpl{
-		secret: secret,
-	}
+	return &JwtManagerImpl{secret: []byte(secret)}
 }
 
-func (njm *JwtManagerImpl) Generate(userID uuid.UUID) (string, error) {
-	claims := jwtlib.MapClaims{
-		"sub": userID,
-		"exp": time.Now().Add(time.Hour * 24).Unix(),
-		"iat": time.Now().Unix()}
-	token := jwtlib.NewWithClaims(jwtlib.SigningMethodHS256, claims)
-	return token.SignedString([]byte(njm.secret))
-}
-
-func (njm *JwtManagerImpl) Verify(token string) (uuid.UUID, error) {
-	parsedToken, err := jwtlib.Parse(token, func(parsedToken *jwtlib.Token) (interface{}, error) {
-		return []byte(njm.secret), nil
+func (njm *JwtManagerImpl) Generate(c Claims) (string, error) {
+	token := jwtlib.NewWithClaims(jwtlib.SigningMethodHS256, wireClaims{
+		RegisteredClaims: jwtlib.RegisteredClaims{
+			Subject:   c.UserID.String(),
+			ID:        c.SessionID.String(),
+			ExpiresAt: jwtlib.NewNumericDate(c.Expires),
+		},
+		Version: c.Version,
 	})
+	return token.SignedString(njm.secret)
+}
+
+// Verify проверяет подпись и срок. Токен без id сессии (такие выпускались
+// раньше) отклоняется: его нельзя отозвать.
+func (njm *JwtManagerImpl) Verify(token string) (Claims, error) {
+	wire := &wireClaims{}
+	_, err := jwtlib.ParseWithClaims(token, wire, func(*jwtlib.Token) (any, error) {
+		return njm.secret, nil
+	}, jwtlib.WithValidMethods([]string{"HS256"}), jwtlib.WithExpirationRequired())
 	if err != nil {
-		return uuid.UUID{}, err
-
+		return Claims{}, err
 	}
-	claims, ok := parsedToken.Claims.(jwtlib.MapClaims)
-	if !ok {
-		err := errors.New("invalid token")
-
-		return uuid.UUID{}, err
+	userID, err := uuid.FromString(wire.Subject)
+	if err != nil {
+		return Claims{}, fmt.Errorf("владелец токена: %w", err)
 	}
-
-	sub := claims["sub"]
-	subStr, ok := sub.(string)
-
-	if !ok {
-		err := errors.New("invalid sub")
-		return uuid.UUID{}, err
-
+	sessionID, err := uuid.FromString(wire.ID)
+	if err != nil {
+		return Claims{}, fmt.Errorf("id сессии: %w", err)
 	}
-	return uuid.FromString(subStr)
+	return Claims{UserID: userID, SessionID: sessionID, Version: wire.Version, Expires: wire.ExpiresAt.Time}, nil
 }
